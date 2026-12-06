@@ -5,6 +5,7 @@ import {
   OUTFIT_EYES,
   type OutfitSkinItem,
 } from './types.ts';
+import { ChibiGltfInstance, loadChibiTemplate } from './ChibiGltfModelManager.ts';
 
 // Helper rút gọn hiển thị tên bảng tên 3D (Hỗ trợ tiếng Việt trọn vẹn lên tới 22 ký tự)
 export function formatNameplateDisplayName(name: string, seatNumber?: number, maxLen = 22): string {
@@ -54,10 +55,15 @@ export class WolfCharacter {
 
   private animTime = 0;
   private currentAnim: 'idle' | 'howl' | 'point' | 'slumber' | 'walk' = 'idle';
+  private gltfMountGroup: THREE.Group;
+  private gltfAvatar?: ChibiGltfInstance;
+  private isGhostDead = false;
+  private isDisposed = false;
 
   constructor(outfit: PlayerOutfitConfig) {
     this.outfit = outfit;
     this.root = new THREE.Group();
+    this.gltfMountGroup = new THREE.Group();
     this.headGroup = new THREE.Group();
     this.bodyGroup = new THREE.Group();
     this.leftArm = new THREE.Group();
@@ -173,7 +179,71 @@ export class WolfCharacter {
 
     this.buildBaseMesh();
     this.buildArchetypeFeatures(skinData);
+    this.root.add(this.gltfMountGroup);
     this.updateOutfit(outfit);
+    if (typeof window !== 'undefined') {
+      void this.tryLoadGltfAvatar();
+    }
+  }
+
+  public isUsingGltfModel(): boolean {
+    return Boolean(this.gltfAvatar);
+  }
+
+  private setProceduralBodyVisible(visible: boolean): void {
+    for (const child of this.headGroup.children) {
+      if (child !== this.hatSlot) {
+        child.visible = visible;
+      }
+    }
+    for (const child of this.bodyGroup.children) {
+      if (child !== this.backSlot) {
+        child.visible = visible;
+      }
+    }
+    this.leftArm.visible = visible;
+    this.rightArm.visible = visible;
+    this.leftLeg.visible = visible;
+    this.rightLeg.visible = visible;
+    this.hatSlot.visible = true;
+    this.backSlot.visible = true;
+  }
+
+  private async tryLoadGltfAvatar(): Promise<void> {
+    const template = await loadChibiTemplate();
+    if (!template || this.isDisposed) {
+      return;
+    }
+    this.attachExternalGltfRoot(template.scene, template.animations, true);
+  }
+
+  public attachExternalGltfRoot(
+    sourceRoot: THREE.Object3D,
+    animations: THREE.AnimationClip[] = [],
+    shouldClone = true
+  ): void {
+    if (this.gltfAvatar) {
+      this.gltfAvatar.dispose();
+      this.gltfAvatar = undefined;
+    }
+    this.gltfMountGroup.clear();
+
+    const avatar = new ChibiGltfInstance(sourceRoot, animations, shouldClone);
+    this.gltfAvatar = avatar;
+    this.gltfMountGroup.add(avatar.group);
+
+    this.setProceduralBodyVisible(false);
+    this.hatSlot.position.set(0, 0.28, 0);
+    this.backSlot.position.set(0, 0.54, -0.24);
+
+    const skinData = this.getSkinData(this.outfit.skinId);
+    const eyeHex = OUTFIT_EYES.find((e) => e.id === this.outfit.eyeGlowId)?.hex ?? 0xef4444;
+    avatar.applySkinVariant(skinData, eyeHex);
+    avatar.setGhostMode(this.isGhostDead);
+
+    if (this.nameplateSprite) {
+      this.nameplateSprite.position.y = this.getTopClearanceY();
+    }
   }
 
   private getSkinData(skinId: string): OutfitSkinItem {
@@ -1061,6 +1131,12 @@ export class WolfCharacter {
     this.backSlot.clear();
     this.buildBackMesh(newOutfit.backItemId);
 
+    // 5b. Đồng bộ skin & mắt sang Aisha GLTF nếu đã mount
+    if (this.gltfAvatar) {
+      this.setProceduralBodyVisible(false);
+      this.gltfAvatar.applySkinVariant(skinData, eyeData?.hex ?? 0xef4444);
+    }
+
     // 6. Cập nhật lại độ cao bảng tên tránh mũ và tai đâm xuyên
     if (this.nameplateSprite) {
       this.nameplateSprite.position.y = this.getTopClearanceY();
@@ -1849,7 +1925,7 @@ export class WolfCharacter {
     } else if (hatId === 'PIRATE_HAT') {
       hatClearance = 0.58;
     } else if (hatId === 'SANTA_HAT') {
-      hatClearance = 0.54;
+      hatClearance = 0.66;
     } else if (hatId === 'WITCH') {
       hatClearance = 0.72;
     } else if (hatId === 'CONICAL_HAT') {
@@ -1863,7 +1939,7 @@ export class WolfCharacter {
     } else if (hatId === 'STRAW_HAT') {
       hatClearance = 0.44;
     } else if (hatId === 'BERET') {
-      hatClearance = 0.40;
+      hatClearance = 0.72;
     } else {
       hatClearance = 0.36;
     }
@@ -1879,7 +1955,8 @@ export class WolfCharacter {
         ? 0.58
         : 0.36;
 
-    return baseHeadY + Math.max(hatClearance, earClearance) + 0.28;
+    const gltfExtraClearance = this.isUsingGltfModel() ? 0.10 : 0;
+    return baseHeadY + Math.max(hatClearance, earClearance) + 0.28 + gltfExtraClearance;
   }
 
   // === BẢNG TÊN NỔI 3D (3D FLOATING NAMEPLATE) ===
@@ -2070,12 +2147,17 @@ export class WolfCharacter {
       }
     }
 
+    if (this.gltfAvatar) {
+      this.gltfAvatar.update(delta, this.currentAnim, this.isStanding, this.animTime);
+    }
+
     if (this.nameplateSprite) {
       this.nameplateSprite.position.y = this.getTopClearanceY(currentHeadOffset);
     }
   }
 
   public setGhostMode(isDead: boolean): void {
+    this.isGhostDead = isDead;
     if (isDead) {
       this.skinMaterial.color.setHex(0x64748b);
       this.skinMaterial.transparent = true;
@@ -2136,5 +2218,18 @@ export class WolfCharacter {
       this.blushMaterial.opacity = 0.6;
       this.eyeMaterial.emissiveIntensity = 0.55;
     }
+
+    if (this.gltfAvatar) {
+      this.gltfAvatar.setGhostMode(isDead);
+    }
+  }
+
+  public dispose(): void {
+    this.isDisposed = true;
+    if (this.gltfAvatar) {
+      this.gltfAvatar.dispose();
+      this.gltfAvatar = undefined;
+    }
+    this.gltfMountGroup.clear();
   }
 }
